@@ -1,0 +1,163 @@
+# -----------------------------------------------------------------------------
+# Title:       02. Differential expression analysis (PLANTILLA)
+# Predecessor: 01_preprocessing_template.R
+# Successor:   03_mra_template.R
+# -----------------------------------------------------------------------------
+#
+# PLANTILLA generica adaptada de pediatric_ALL_TEs/workflow/scripts/
+# 02_DEA_relapse_nonrelapse.R.
+#
+# Corre DESeq2 sobre los counts filtrados y construye la firma de expresion
+# (vector de estadisticos de Wald) que 03_mra_template.R usara como entrada
+# de la master regulator analysis.
+#
+# Outputs (RESULT_DIR):
+#   dds.rds                 objeto DESeqDataSet ajustado
+#   dea_full_results.tsv    tabla completa de resultados (todos los genes testeados)
+#   degs_table.tsv          DEGs significativos (|log2FC| >= LFC_THRESHOLD, padj < PADJ_THRESHOLD)
+#   molecular_sign_stat.rds vector nombrado de estadisticos de Wald (simbolo -> stat)
+#
+# >>> ADAPTAR: bloque CONFIG mas abajo.
+#
+# Ejecutar desde la raiz del proyecto: Rscript scripts/02_DEA_template.R
+# -----------------------------------------------------------------------------
+
+suppressPackageStartupMessages({
+  library(DESeq2)
+})
+
+# =============================================================================
+# CONFIG  >>> ADAPTAR TODO ESTE BLOQUE A TU DATASET
+# =============================================================================
+
+LFC_THRESHOLD  <- 0.5   # umbral de |log2FoldChange| para considerar un DEG
+PADJ_THRESHOLD <- 0.05
+RESULT_DIR     <- "results/02_DEA"
+dir.create(RESULT_DIR, recursive = TRUE, showWarnings = FALSE)
+
+COUNTS_DEA_PATH <- "results/dataset/01_preprocessing/counts_DEA.tsv"
+VST_TOTAL_PATH  <- "results/dataset/01_preprocessing/counts_VST_total.tsv"  # solo para el chequeo final
+SAMPLES_CSV     <- "config/samples.csv"
+SAMPLE_ID_COL   <- "sample"
+
+# --- Traduccion de IDs a simbolos (debe coincidir con lo hecho en 01) --------
+TRANSLATE_SYMBOLS <- TRUE
+FEATURES_RDS      <- "results/dataset/features.rds"
+FEATURE_ID_COL    <- "gene.name"
+FEATURE_TYPE_COL  <- "gene.type"
+
+# --- Diseno / contraste --------------------------------------------------------
+# GROUP_COL: variable de comparacion (debe existir en SAMPLES_CSV, con estos
+# valores exactos). GROUP_LEVELS: c(referencia, comparacion) -- el orden
+# importa: log2FoldChange positivo = mayor expresion en GROUP_LEVELS[2].
+GROUP_COL    <- "condition"
+GROUP_LEVELS <- c("control", "case")
+
+# =============================================================================
+# Fin de CONFIG
+# =============================================================================
+
+if (TRANSLATE_SYMBOLS) source("R/utils_annotation.R")
+
+# ---------------------------------------------------------------------------
+# 1. Cargar entradas
+# ---------------------------------------------------------------------------
+counts_dea <- read.delim(COUNTS_DEA_PATH, row.names = 1, check.names = FALSE)
+counts_dea <- as.matrix(counts_dea)
+mode(counts_dea) <- "integer"
+
+samples <- read.csv(SAMPLES_CSV, stringsAsFactors = FALSE)
+samples <- samples[match(colnames(counts_dea), samples[[SAMPLE_ID_COL]]), ]
+samples[[GROUP_COL]] <- factor(samples[[GROUP_COL]], levels = GROUP_LEVELS)
+stopifnot(identical(colnames(counts_dea), samples[[SAMPLE_ID_COL]]))
+
+if (TRANSLATE_SYMBOLS) {
+  features     <- readRDS(FEATURES_RDS)
+  features_dea <- features[match(rownames(counts_dea), features[[FEATURE_ID_COL]]), ]
+}
+
+# ---------------------------------------------------------------------------
+# 2. Expresion diferencial
+# ---------------------------------------------------------------------------
+design_formula <- as.formula(paste("~", GROUP_COL))
+dds <- DESeqDataSetFromMatrix(
+  countData = counts_dea,
+  colData   = DataFrame(samples),
+  design    = design_formula
+)
+dds <- DESeq(dds)
+saveRDS(dds, file.path(RESULT_DIR, "dds.rds"))
+
+# ---------------------------------------------------------------------------
+# 3. Tabla de resultados (ordenada por p-valor ajustado)
+# ---------------------------------------------------------------------------
+res <- results(dds, contrast = c(GROUP_COL, GROUP_LEVELS[2], GROUP_LEVELS[1]))
+res_order <- as.data.frame(res[order(res$padj), ])
+
+# ---------------------------------------------------------------------------
+# 4. Traducir IDs a simbolos de gen (OPCIONAL, misma regla que en 01)
+# ---------------------------------------------------------------------------
+if (TRANSLATE_SYMBOLS) {
+  feat_res <- features_dea[match(rownames(res_order), features_dea[[FEATURE_ID_COL]]), ]
+
+  ensembl_ids <- rownames(res_order)[
+    feat_res[[FEATURE_TYPE_COL]] == CANONICAL_TYPE & grepl("^ENSG[0-9]+", rownames(res_order))
+  ]
+  symbol_map <- build_ensembl_symbol_map(ensembl_ids)
+
+  res_order$gene_symbol <- resolve_gene_symbols(
+    ids        = rownames(res_order),
+    gene_type  = feat_res[[FEATURE_TYPE_COL]],
+    symbol_map = symbol_map
+  )
+  res_order <- res_order[!is.na(res_order$gene_symbol), ]
+
+  # Para simbolos duplicados, quedarse con el de mayor estadistico de Wald
+  res_order <- res_order[order(res_order$stat, decreasing = TRUE), ]
+  res_order <- res_order[!duplicated(res_order$gene_symbol), ]
+  rownames(res_order) <- res_order$gene_symbol
+} else {
+  res_order$gene_symbol <- rownames(res_order)
+}
+
+message("Genes in signature after symbol resolution: ", nrow(res_order))
+
+res_full <- res_order[order(res_order$padj), ]
+write.table(
+  data.frame(gene = rownames(res_full), res_full, row.names = NULL, check.names = FALSE),
+  file.path(RESULT_DIR, "dea_full_results.tsv"), sep = "\t", quote = FALSE, row.names = FALSE
+)
+
+# ---------------------------------------------------------------------------
+# 5. Genes diferencialmente expresados
+# ---------------------------------------------------------------------------
+degs <- res_full[
+  !is.na(res_full$padj) &
+    abs(res_full$log2FoldChange) >= LFC_THRESHOLD &
+    res_full$padj < PADJ_THRESHOLD,
+]
+message("Significant DEGs: ", nrow(degs))
+write.table(
+  data.frame(gene = rownames(degs), degs, row.names = NULL, check.names = FALSE),
+  file.path(RESULT_DIR, "degs_table.tsv"), sep = "\t", quote = FALSE, row.names = FALSE
+)
+
+# ---------------------------------------------------------------------------
+# 6. Firma molecular
+#    Vector nombrado de estadisticos de Wald para toda la firma testeada.
+#    Sus nombres comparten el namespace de simbolos de counts_VST_total.tsv.
+# ---------------------------------------------------------------------------
+molecular_sign_stat <- setNames(res_full$stat, rownames(res_full))
+saveRDS(molecular_sign_stat, file.path(RESULT_DIR, "molecular_sign_stat.rds"))
+
+# Chequeo de consistencia: la firma debe compartir namespace con la matriz VST.
+if (file.exists(VST_TOTAL_PATH)) {
+  vst_genes <- read.delim(VST_TOTAL_PATH, row.names = 1, check.names = FALSE)
+  if (!setequal(rownames(vst_genes), names(molecular_sign_stat))) {
+    warning("Gene sets of counts_VST_total and molecular_sign_stat differ.")
+  } else {
+    message("Signature and VST matrix share the same gene set.")
+  }
+}
+
+message("Done. Outputs written to ", RESULT_DIR, ".")
