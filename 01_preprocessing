@@ -1,0 +1,159 @@
+# -----------------------------------------------------------------------------
+# Title:       01. Data processing (PLANTILLA)
+# Predecessor: 00_EDA_template.R
+# Successor:   02_DEA_template.R
+# -----------------------------------------------------------------------------
+#
+# PLANTILLA generica adaptada de pediatric_ALL_TEs/workflow/scripts/
+# 01_preprocessing_relapse_nonrelapse.R.
+#
+# Prepara la matriz de counts para el analisis de expresion diferencial y
+# los pasos posteriores: filtra muestras/genes de baja calidad, normaliza
+# con VST, opcionalmente traduce IDs a simbolos de gen, y separa la matriz
+# VST por grupo (necesaria para construir un regulon por grupo en 03_mra).
+#
+# >>> ADAPTAR: bloque CONFIG mas abajo.
+#
+# Ejecutar desde la raiz del proyecto: Rscript scripts/01_preprocessing_template.R
+# -----------------------------------------------------------------------------
+
+suppressPackageStartupMessages({
+  library(DESeq2)
+})
+
+# =============================================================================
+# CONFIG  >>> ADAPTAR TODO ESTE BLOQUE A TU DATASET
+# =============================================================================
+
+# --- Filtrado -------------------------------------------------------------
+MIN_COUNT   <- 3     # un gen debe alcanzar este count...
+MIN_SAMPLES <- 17    # ...en al menos este numero de muestras para conservarse
+# >>> ADAPTAR: IDs de muestras a excluir por baja calidad (vacio si ninguna)
+DROP_SAMPLES <- c()
+
+# --- Traduccion de IDs a simbolos (OPCIONAL) -------------------------------
+# Si tu matriz ya esta indexada por el ID que quieres usar en la firma/
+# regulon (p.ej. ya son simbolos HGNC, o no trabajas con humano), pon
+# TRANSLATE_SYMBOLS <- FALSE y saltate R/utils_annotation.R.
+TRANSLATE_SYMBOLS <- TRUE
+FEATURES_RDS      <- "results/dataset/features.rds"
+FEATURE_ID_COL    <- "gene.name"
+FEATURE_TYPE_COL  <- "gene.type"   # solo se usa si TRANSLATE_SYMBOLS es TRUE
+
+# --- Rutas --------------------------------------------------------------------
+COUNTS_PATH  <- "results/dataset/00_EDA/counts_subset.tsv"   # salida de 00_EDA_template.R
+SAMPLES_CSV  <- "config/samples.csv"
+RESULT_DIR   <- "results/dataset/01_preprocessing"
+dir.create(RESULT_DIR, recursive = TRUE, showWarnings = FALSE)
+
+# --- Columnas / grupos (deben coincidir con 00_EDA_template.R) ---------------
+SAMPLE_ID_COL <- "sample"
+GROUP_COL     <- "condition"
+GROUP_LEVELS  <- c("control", "case")     # referencia primero
+
+# =============================================================================
+# Fin de CONFIG
+# =============================================================================
+
+if (TRANSLATE_SYMBOLS) source("R/utils_annotation.R")
+
+write_matrix <- function(mat, path, id_name = "gene") {
+  out <- data.frame(mat, check.names = FALSE)
+  out <- cbind(setNames(data.frame(rownames(mat), stringsAsFactors = FALSE), id_name), out)
+  write.table(out, path, sep = "\t", quote = FALSE, row.names = FALSE)
+}
+
+# ---------------------------------------------------------------------------
+# 1. Cargar entradas
+# ---------------------------------------------------------------------------
+counts <- read.delim(COUNTS_PATH, row.names = 1, check.names = FALSE)
+counts <- as.matrix(counts)
+
+samples <- read.csv(SAMPLES_CSV, stringsAsFactors = FALSE)
+samples <- samples[match(colnames(counts), samples[[SAMPLE_ID_COL]]), ]
+stopifnot(identical(colnames(counts), samples[[SAMPLE_ID_COL]]))
+
+if (TRANSLATE_SYMBOLS) {
+  features <- readRDS(FEATURES_RDS)
+  features <- features[match(rownames(counts), features[[FEATURE_ID_COL]]), ]
+  stopifnot(identical(rownames(counts), features[[FEATURE_ID_COL]]))
+}
+
+# ---------------------------------------------------------------------------
+# 2. Filtrado de muestras
+# ---------------------------------------------------------------------------
+keep_samples <- !(samples[[SAMPLE_ID_COL]] %in% DROP_SAMPLES)
+samples <- samples[keep_samples, ]
+counts  <- counts[, samples[[SAMPLE_ID_COL]]]
+
+message("Samples retained: ", ncol(counts))
+print(table(samples[[GROUP_COL]]))
+
+# ---------------------------------------------------------------------------
+# 3. Filtrado de genes
+#    Conserva genes expresados >= MIN_COUNT en al menos MIN_SAMPLES muestras.
+# ---------------------------------------------------------------------------
+expressed  <- rowSums(counts >= MIN_COUNT) >= MIN_SAMPLES
+counts_dea <- counts[expressed, ]
+message("Genes retained after expression filter: ", nrow(counts_dea))
+
+if (TRANSLATE_SYMBOLS) {
+  features_dea <- features[match(rownames(counts_dea), features[[FEATURE_ID_COL]]), ]
+}
+
+write_matrix(counts_dea, file.path(RESULT_DIR, "counts_DEA.tsv"))
+
+# ---------------------------------------------------------------------------
+# 4. Normalizacion VST (blind)
+#    blind = TRUE mantiene la transformacion independiente del fenotipo.
+# ---------------------------------------------------------------------------
+mode(counts_dea) <- "integer"
+dds <- DESeqDataSetFromMatrix(
+  countData = counts_dea,
+  colData   = DataFrame(samples),
+  design    = ~ 1
+)
+vsd_mat <- assay(vst(dds, blind = TRUE))
+
+# ---------------------------------------------------------------------------
+# 5. Traducir IDs a simbolos de gen (OPCIONAL, ver TRANSLATE_SYMBOLS)
+# ---------------------------------------------------------------------------
+if (TRANSLATE_SYMBOLS) {
+  ensembl_ids <- rownames(vsd_mat)[
+    features_dea[[FEATURE_TYPE_COL]] == CANONICAL_TYPE &
+      grepl("^ENSG[0-9]+", rownames(vsd_mat))
+  ]
+  symbol_map <- build_ensembl_symbol_map(ensembl_ids)
+
+  gene_symbol <- resolve_gene_symbols(
+    ids        = rownames(vsd_mat),
+    gene_type  = features_dea[[FEATURE_TYPE_COL]],
+    symbol_map = symbol_map
+  )
+
+  keep <- !is.na(gene_symbol)
+  message("IDs discarded (no symbol found): ", sum(!keep))
+  vsd_mat     <- vsd_mat[keep, ]
+  gene_symbol <- gene_symbol[keep]
+
+  # Colapsar simbolos duplicados promediando entre muestras
+  symbol_sums <- rowsum(vsd_mat, group = gene_symbol)
+  symbol_freq <- as.vector(table(gene_symbol)[rownames(symbol_sums)])
+  vst_total   <- symbol_sums / symbol_freq
+} else {
+  vst_total <- vsd_mat
+}
+
+message("Final expression matrix: ", nrow(vst_total), " genes x ", ncol(vst_total), " samples")
+write_matrix(vst_total, file.path(RESULT_DIR, "counts_VST_total.tsv"))
+
+# ---------------------------------------------------------------------------
+# 6. Separar la matriz VST por grupo
+#    Necesario para construir un regulon (corto) por grupo en 03_mra.
+# ---------------------------------------------------------------------------
+for (lvl in GROUP_LEVELS) {
+  lvl_samples <- samples[[SAMPLE_ID_COL]][samples[[GROUP_COL]] == lvl]
+  write_matrix(vst_total[, lvl_samples], file.path(RESULT_DIR, sprintf("counts_VST_%s.tsv", lvl)))
+}
+
+message("Done. Outputs written to ", RESULT_DIR, ".")
