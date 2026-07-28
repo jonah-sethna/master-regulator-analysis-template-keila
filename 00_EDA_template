@@ -1,0 +1,455 @@
+# -----------------------------------------------------------------------------
+# Title:       00. Exploratory data analysis (template)
+# Predecessor: ninguno (primer paso del pipeline)
+# Successor:   01_preprocessing_template.R
+# -----------------------------------------------------------------------------
+#
+# PLANTILLA generica adaptada de pediatric_ALL_TEs/workflow/scripts/
+# 00_EDA_relapse_nonrelapse.R. QC exploratorio sobre la matriz de counts,
+# restringido al grupo/contraste que quieras analizar.
+#
+# Que hace:
+#   1. Library size          (todos los features / por tipo de feature, si aplica)
+#   2. Distribucion de counts (boxplots por muestra + violin por tipo de feature)
+#   3. Retencion de features  (rowSums(counts >= umbral) >= n_muestras)
+#   4. PCA                    coloreado por variables clinicas/tecnicas de interes
+#
+# >>> ADAPTAR: bloque CONFIG mas abajo. Busca "ADAPTAR" para cada punto que
+# necesitas revisar. El resto del script no deberia requerir cambios salvo
+# que quieras anadir/quitar paneles.
+#
+# Ejecutar desde la raiz del proyecto: Rscript scripts/00_EDA_template.R
+# -----------------------------------------------------------------------------
+
+suppressPackageStartupMessages({
+  library(ggplot2)
+  library(dplyr)
+  library(tidyr)
+  library(tibble)
+  library(patchwork)
+  library(ggrepel)
+  library(scales)
+})
+
+source("R/theme_pub.R")
+
+# =============================================================================
+# CONFIG  >>> ADAPTAR TODO ESTE BLOQUE A TU DATASET
+# =============================================================================
+
+# --- Rutas de entrada ---------------------------------------------------------
+# COUNTS_RDS: matriz de counts crudos, genes/features (filas) x muestras (cols).
+# FEATURES_RDS: tabla de anotacion por feature (opcional). Si no tienes una,
+#   pon FEATURES_RDS <- NULL y FEATURE_TYPE_COL <- NULL (se salta la logica
+#   de "tipo de feature" y trata todo como un solo grupo "All").
+COUNTS_RDS   <- "results/dataset/counts.rds"
+FEATURES_RDS <- "results/dataset/features.rds"
+SAMPLES_CSV  <- "config/samples.csv"
+
+# --- Columnas de la tabla de features (si FEATURES_RDS no es NULL) -----------
+FEATURE_ID_COL   <- "gene.name"   # columna que debe matchear rownames(counts)
+FEATURE_TYPE_COL <- "gene.type"   # columna categorica de tipo de feature (o NULL)
+# >>> ADAPTAR: los niveles reales de tu columna de tipo. Deben coincidir con
+# los valores de FEATURE_TYPE_COL. Puedes tener 1, 2, 3... niveles.
+FEATURE_TYPE_LEVELS <- c("Type1", "Type2", "Type3")
+FEATURE_TYPE_LABELS <- c("Type1", "Type2", "Type3")
+
+# --- Columnas de la tabla de muestras ------------------------------------------
+SAMPLE_ID_COL <- "sample"          # columna con el ID de muestra (debe matchear colnames(counts))
+GROUP_COL     <- "condition"       # variable de comparacion principal (tu "relapse"/"phenotype")
+# >>> ADAPTAR: niveles de tu variable de grupo. El primero se usa como
+# referencia (aparece primero en leyendas/paletas).
+GROUP_LEVELS  <- c("control", "case")
+GROUP_LABELS  <- c("Control", "Case")
+# Valores de GROUP_COL a EXCLUIR por completo (p.ej. un tercer grupo que no
+# pertenece a ninguno de los dos brazos de la comparacion). Vector vacio si
+# no aplica.
+DROP_GROUP_LEVELS <- c()
+
+# >>> ADAPTAR: columnas adicionales de metadatos por las que quieras colorear
+# el PCA (sexo, hospital, lote, instrumento, banda de riesgo, etc.). Deja
+# c() si no quieres paneles extra.
+EXTRA_METADATA_COLS <- c()
+
+# --- Salidas -------------------------------------------------------------------
+RESULT_DIR <- "results/dataset/00_EDA"
+FIGURE_DIR <- "figures/00_EDA"
+dir.create(RESULT_DIR, recursive = TRUE, showWarnings = FALSE)
+dir.create(FIGURE_DIR, recursive = TRUE, showWarnings = FALSE)
+
+# =============================================================================
+# Fin de CONFIG
+# =============================================================================
+
+USE_FEATURE_TYPE <- !is.null(FEATURES_RDS) && !is.null(FEATURE_TYPE_COL)
+
+title_theme <- function() {
+  theme(plot.title = element_text(hjust = 0.5, face = "bold",
+                                   size = SIZE_TITLE + 2, family = FONT_FAMILY))
+}
+
+save_fig <- function(plot, name, width, height) {
+  ggsave(file.path(FIGURE_DIR, paste0(name, ".png")), plot,
+         width = width, height = height, units = "in", dpi = EXPORT_DPI)
+  ggsave(file.path(FIGURE_DIR, paste0(name, ".pdf")), plot,
+         width = width, height = height, units = "in", device = cairo_pdf)
+}
+
+write_matrix <- function(mat, path, id_name = "gene") {
+  out <- data.frame(mat, check.names = FALSE)
+  out <- cbind(setNames(data.frame(rownames(mat), stringsAsFactors = FALSE), id_name), out)
+  write.table(out, path, sep = "\t", quote = FALSE, row.names = FALSE)
+}
+
+# ---------------------------------------------------------------------------
+# 0. Cargar entradas y construir la matriz del contraste de interes
+# ---------------------------------------------------------------------------
+counts  <- readRDS(COUNTS_RDS)
+samples <- read.csv(SAMPLES_CSV, stringsAsFactors = FALSE)
+
+if (USE_FEATURE_TYPE) {
+  features <- readRDS(FEATURES_RDS)
+  stopifnot(identical(rownames(counts), features[[FEATURE_ID_COL]]))
+}
+stopifnot(setequal(colnames(counts), samples[[SAMPLE_ID_COL]]))
+
+if (length(DROP_GROUP_LEVELS) > 0) {
+  keep_samples <- !(samples[[GROUP_COL]] %in% DROP_GROUP_LEVELS)
+  samples <- samples[keep_samples, ]
+  counts  <- counts[, samples[[SAMPLE_ID_COL]]]
+}
+
+samples$group <- factor(samples[[GROUP_COL]], levels = GROUP_LEVELS, labels = GROUP_LABELS)
+
+message("Samples retained: ", ncol(counts))
+print(table(samples$group))
+
+write_matrix(counts, file.path(RESULT_DIR, "counts_subset.tsv"))
+
+# ---------------------------------------------------------------------------
+# 1. LIBRARY SIZE
+#    Library size por muestra (total, y por tipo de feature si aplica),
+#    en log10 con eje etiquetado en unidades K/M. La cerca inferior
+#    (Q1 - 1.5*IQR en escala log10) marca muestras de profundidad inusual.
+# ---------------------------------------------------------------------------
+log10_fence <- function(x) {
+  lx <- log10(x)
+  10^(quantile(lx, 0.25) - 1.5 * IQR(lx))
+}
+
+libsize_df <- data.frame(
+  sample = samples[[SAMPLE_ID_COL]],
+  group  = samples$group,
+  All    = colSums(counts)[samples[[SAMPLE_ID_COL]]]
+)
+if (USE_FEATURE_TYPE) {
+  for (i in seq_along(FEATURE_TYPE_LEVELS)) {
+    lvl <- FEATURE_TYPE_LEVELS[i]
+    libsize_df[[lvl]] <- colSums(counts[features[[FEATURE_TYPE_COL]] == lvl, , drop = FALSE])[samples[[SAMPLE_ID_COL]]]
+  }
+}
+
+count_label <- label_number(scale_cut = cut_short_scale())
+
+build_libsize_panel <- function(df, y_col, panel_title) {
+  local_levels <- df$sample[order(df$group, df[[y_col]])]
+  df$sample <- factor(df$sample, levels = local_levels)
+
+  fence     <- log10_fence(df[[y_col]])
+  log_value <- log10(df[[y_col]])
+  df$log_value <- log_value
+
+  breaks    <- seq(floor(min(log_value)), ceiling(max(log_value)))
+  floor_val <- floor(min(log_value)) - 0.4
+
+  ggplot(df, aes(x = sample, y = log_value, fill = group)) +
+    geom_col(color = "gray30", linewidth = 0.15, width = 0.7) +
+    geom_hline(yintercept = log10(fence), linetype = "dashed", color = "black", linewidth = 0.35) +
+    coord_cartesian(ylim = c(floor_val, NA)) +
+    scale_y_continuous(breaks = breaks, labels = count_label(10^breaks)) +
+    scale_fill_manual(values = make_palette(levels(df$group)), name = "Group") +
+    labs(x = "Sample", y = "Library size", title = panel_title,
+         subtitle = sprintf("Lower fence = %s", count_label(fence))) +
+    theme_pub() +
+    theme(
+      axis.text.x  = element_text(angle = 90, hjust = 1, vjust = 0.5, size = SIZE_AXIS_TEXT - 2),
+      axis.title   = element_text(face = "bold"),
+      plot.title   = element_text(face = "bold"),
+      legend.title = element_text(face = "bold"),
+      plot.subtitle = element_text(size = SIZE_ANNOTATION, family = FONT_FAMILY),
+      panel.grid.major = element_line(color = "gray85", linewidth = 0.25),
+      panel.grid.minor = element_blank(),
+      legend.position = "top"
+    )
+}
+
+libsize_panels <- list(build_libsize_panel(libsize_df, "All", "A. All features"))
+if (USE_FEATURE_TYPE) {
+  for (i in seq_along(FEATURE_TYPE_LEVELS)) {
+    tag <- LETTERS[i + 1]
+    libsize_panels[[i + 1]] <- build_libsize_panel(
+      libsize_df, FEATURE_TYPE_LEVELS[i],
+      sprintf("%s. %s", tag, FEATURE_TYPE_LABELS[i])
+    )
+  }
+}
+
+fig1 <- wrap_plots(libsize_panels, ncol = 1) +
+  plot_layout(axes = "collect", guides = "collect") +
+  plot_annotation(
+    title = "LIBRARY SIZE ACROSS ALL SAMPLES",
+    caption = "Lower fence: Q1 - 1.5x IQR of log10 library size. Samples below the dashed line have unusually low sequencing depth.",
+    theme = title_theme()
+  ) &
+  theme(legend.position = "top")
+
+save_fig(fig1, "01_library_size", width = FIG_W, height = FIG_H * (0.4 * length(libsize_panels) + 0.35))
+message("Figure 1 (library size) saved.")
+
+# ---------------------------------------------------------------------------
+# 2. COUNTS DISTRIBUTION
+#    Boxplots de log2(count + 1) por muestra, mas panel global comparando
+#    tipos de feature (violin, si aplica). LOW_COUNT_FENCE es solo una
+#    referencia visual (por defecto, count crudo = 3).
+# ---------------------------------------------------------------------------
+LOW_COUNT_FENCE <- log2(3 + 1)
+
+sample_order <- samples[[SAMPLE_ID_COL]][order(samples$group, libsize_df$All[samples[[SAMPLE_ID_COL]]])]
+
+to_long <- function(mat) {
+  as.data.frame(mat) %>%
+    rownames_to_column("feature") %>%
+    pivot_longer(-feature, names_to = "sample", values_to = "count") %>%
+    left_join(samples[, c(SAMPLE_ID_COL, "group")], by = setNames(SAMPLE_ID_COL, "sample")) %>%
+    mutate(
+      sample    = factor(sample, levels = sample_order),
+      log_count = log2(count + 1)
+    )
+}
+
+df_all <- to_long(counts)
+
+build_counts_panel <- function(df, panel_title) {
+  sample_means <- df %>%
+    mutate(sample = as.character(sample)) %>%
+    group_by(sample, group) %>%
+    summarise(mean_log_count = mean(log_count), .groups = "drop") %>%
+    arrange(group, mean_log_count)
+  df$sample <- factor(as.character(df$sample), levels = sample_means$sample)
+
+  ggplot(df, aes(x = sample, y = log_count, fill = group)) +
+    geom_boxplot(outlier.shape = NA, linewidth = 0.15, width = 0.7) +
+    stat_summary(fun = mean, geom = "point", shape = 23, size = 1.2,
+                 fill = "white", color = "black") +
+    geom_hline(yintercept = LOW_COUNT_FENCE, linetype = "dashed", color = "black", linewidth = 0.35) +
+    scale_fill_manual(values = make_palette(levels(df$group)), name = "Group") +
+    labs(x = NULL, y = expression(log[2] ~ "(count + 1)"), title = panel_title) +
+    theme_pub() +
+    theme(
+      axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = SIZE_AXIS_TEXT - 2),
+      axis.title   = element_text(face = "bold"),
+      plot.title   = element_text(face = "bold"),
+      legend.title = element_text(face = "bold"),
+      panel.grid.major = element_line(color = "gray85", linewidth = 0.25),
+      panel.grid.minor = element_blank(),
+      legend.position = "top"
+    )
+}
+
+counts_panels <- list(build_counts_panel(df_all, "A. All features"))
+
+violin_df <- df_all %>% mutate(feature_group = "All")
+if (USE_FEATURE_TYPE) {
+  for (i in seq_along(FEATURE_TYPE_LEVELS)) {
+    lvl <- FEATURE_TYPE_LEVELS[i]
+    df_type <- to_long(counts[features[[FEATURE_TYPE_COL]] == lvl, , drop = FALSE])
+    tag <- LETTERS[length(counts_panels) + 1]
+    counts_panels[[length(counts_panels) + 1]] <- build_counts_panel(
+      df_type, sprintf("%s. %s", tag, FEATURE_TYPE_LABELS[i])
+    )
+    violin_df <- bind_rows(violin_df, df_type %>% mutate(feature_group = FEATURE_TYPE_LABELS[i]))
+  }
+
+  violin_df <- violin_df %>%
+    mutate(feature_group = factor(feature_group, levels = c("All", FEATURE_TYPE_LABELS)))
+
+  zero_pct <- violin_df %>%
+    group_by(feature_group) %>%
+    summarise(pct_zero = mean(count == 0) * 100, .groups = "drop")
+  y_max <- max(violin_df$log_count, na.rm = TRUE)
+
+  tag <- LETTERS[length(counts_panels) + 1]
+  violin_panel <- ggplot(violin_df, aes(x = feature_group, y = log_count, fill = feature_group)) +
+    geom_violin(color = "gray30", linewidth = 0.15) +
+    geom_hline(yintercept = LOW_COUNT_FENCE, linetype = "dashed", color = "black", linewidth = 0.35) +
+    geom_text(
+      data = zero_pct,
+      aes(x = feature_group, y = y_max * 1.08, label = sprintf("%.1f%% zeros", pct_zero)),
+      inherit.aes = FALSE, size = SIZE_ANNOTATION / .pt, family = FONT_FAMILY
+    ) +
+    scale_fill_manual(values = color_feature_type, name = "Feature group") +
+    scale_y_continuous(expand = expansion(mult = c(0.02, 0.15))) +
+    labs(x = "Feature group", y = expression(log[2] ~ "(count + 1)"),
+         title = sprintf("%s. Global expression comparison across feature groups", tag)) +
+    theme_pub() +
+    theme(
+      axis.title      = element_text(face = "bold"),
+      plot.title      = element_text(face = "bold"),
+      panel.grid.major = element_line(color = "gray85", linewidth = 0.25),
+      panel.grid.minor = element_blank(),
+      legend.position = "top"
+    )
+  counts_panels[[length(counts_panels) + 1]] <- violin_panel
+}
+
+fig2 <- wrap_plots(counts_panels, ncol = 1) +
+  plot_layout(axes = "collect", guides = "collect") +
+  plot_annotation(title = "COUNTS DISTRIBUTION ACROSS SAMPLES", theme = title_theme()) &
+  theme(legend.position = "top")
+
+save_fig(fig2, "02_counts_distribution", width = FIG_W, height = FIG_H * (0.45 * length(counts_panels)))
+message("Figure 2 (counts distribution) saved.")
+
+# ---------------------------------------------------------------------------
+# 3. FEATURE RETENTION
+#    Features retenidos bajo rowSums(counts >= umbral) >= n_muestras, para
+#    varias combinaciones (umbral, n_muestras) mas la linea base sin filtrar.
+#    >>> ADAPTAR: RETENTION_COMBOS a los umbrales que te interesen.
+# ---------------------------------------------------------------------------
+RETENTION_COMBOS <- list(
+  list(threshold = NA, n_samples = NA, label = "No filtering"),
+  list(threshold = 3,  n_samples = round(0.5 * ncol(counts)), label = "Counts >= 3 (>=50% samples)"),
+  list(threshold = 5,  n_samples = round(0.5 * ncol(counts)), label = "Counts >= 5 (>=50% samples)")
+)
+threshold_labels <- vapply(RETENTION_COMBOS, `[[`, character(1), "label")
+
+if (USE_FEATURE_TYPE) {
+  count_retained <- function(threshold, n_samples) {
+    keep <- if (is.na(threshold)) rep(TRUE, nrow(counts)) else rowSums(counts >= threshold) >= n_samples
+    data.frame(
+      feature_type = factor(FEATURE_TYPE_LABELS, levels = FEATURE_TYPE_LABELS),
+      n_retained = sapply(FEATURE_TYPE_LEVELS, function(lvl) sum(keep & features[[FEATURE_TYPE_COL]] == lvl))
+    )
+  }
+} else {
+  count_retained <- function(threshold, n_samples) {
+    keep <- if (is.na(threshold)) rep(TRUE, nrow(counts)) else rowSums(counts >= threshold) >= n_samples
+    data.frame(feature_type = factor("All"), n_retained = sum(keep))
+  }
+}
+
+retention_df <- bind_rows(lapply(RETENTION_COMBOS, function(combo) {
+  df <- count_retained(combo$threshold, combo$n_samples)
+  df$threshold_label <- combo$label
+  df
+}))
+retention_df$threshold_label <- factor(retention_df$threshold_label, levels = threshold_labels)
+
+dodge <- position_dodge(width = 0.85)
+retention_palette <- if (USE_FEATURE_TYPE) color_feature_type[FEATURE_TYPE_LABELS] else c("All" = "#ABABAB")
+
+fig3 <- ggplot(retention_df, aes(x = threshold_label, y = n_retained, fill = feature_type)) +
+  geom_col(position = dodge, color = "gray30", linewidth = 0.15, width = 0.8) +
+  geom_text(aes(label = comma(n_retained)), position = dodge,
+            vjust = -0.3, size = SIZE_BAR_LABEL / .pt, family = FONT_FAMILY) +
+  scale_fill_manual(values = retention_palette, name = "Feature group") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15)), labels = comma) +
+  labs(x = "Filtering threshold", y = "Number of retained features",
+       title = "FEATURE RETENTION UNDER DIFFERENT THRESHOLDS") +
+  theme_pub() +
+  theme(
+    axis.title      = element_text(face = "bold"),
+    axis.title.x    = element_text(margin = margin(t = 10)),
+    axis.title.y    = element_text(margin = margin(r = 10)),
+    panel.grid.major = element_line(color = "gray85", linewidth = 0.25),
+    panel.grid.minor = element_blank(),
+    legend.position = "top"
+  ) +
+  title_theme()
+
+save_fig(fig3, "03_feature_retention", width = FIG_W, height = FIG_H * 0.55)
+message("Figure 3 (feature retention) saved.")
+
+# ---------------------------------------------------------------------------
+# 4. PCA coloreado por metadatos clinicos/tecnicos
+#    log2(count + 1) sobre features no-cero (sin VST ni normalizacion por
+#    tamano de libreria); PC1/PC2 se colorean por GROUP_COL y por cada
+#    columna listada en EXTRA_METADATA_COLS.
+# ---------------------------------------------------------------------------
+nonzero   <- rowSums(counts) > 0
+counts_nz <- counts[nonzero, ]
+message("Non-zero features used for PCA: ", nrow(counts_nz), " / ", nrow(counts))
+
+log_counts <- log2(counts_nz + 1)
+pca     <- prcomp(t(log_counts), center = TRUE, scale. = FALSE)
+pct_var <- round(100 * pca$sdev^2 / sum(pca$sdev^2))
+
+pca_df <- data.frame(
+  sample = rownames(pca$x),
+  PC1    = pca$x[, "PC1"],
+  PC2    = pca$x[, "PC2"]
+) %>%
+  left_join(samples, by = setNames(SAMPLE_ID_COL, "sample"))
+
+# Outliers multivariados en PC1/PC2 (distancia de Mahalanobis, percentil 97.5
+# de la chi-cuadrado de referencia). Son los unicos puntos etiquetados.
+pca_center <- colMeans(pca_df[, c("PC1", "PC2")])
+pca_cov    <- cov(pca_df[, c("PC1", "PC2")])
+pca_maha   <- mahalanobis(pca_df[, c("PC1", "PC2")], center = pca_center, cov = pca_cov)
+pca_df$is_outlier <- pca_maha > qchisq(0.975, df = 2)
+message("PCA outliers labeled (Mahalanobis distance, PC1/PC2, >97.5th pct): ", sum(pca_df$is_outlier))
+
+build_pca_panel <- function(color_var, palette, legend_title, panel_title) {
+  ggplot(pca_df, aes(x = PC1, y = PC2, fill = .data[[color_var]])) +
+    geom_point(shape = 21, size = 2.2, color = "gray30", stroke = 0.3) +
+    ggrepel::geom_text_repel(
+      data = dplyr::filter(pca_df, is_outlier),
+      mapping = aes(x = PC1, y = PC2, label = sample),
+      inherit.aes = FALSE,
+      size = SIZE_ANNOTATION / .pt, family = FONT_FAMILY,
+      segment.size = 0.2, segment.color = "gray40",
+      seed = 42, show.legend = FALSE
+    ) +
+    scale_fill_manual(values = palette, name = legend_title, na.value = "gray80") +
+    labs(
+      x = sprintf("PC1 (%d%% variance)", pct_var[1]),
+      y = sprintf("PC2 (%d%% variance)", pct_var[2]),
+      title = panel_title
+    ) +
+    theme_pub() +
+    theme(
+      axis.title      = element_text(face = "bold"),
+      plot.title      = element_text(face = "bold"),
+      legend.position = "right",
+      legend.key.size = unit(0.25, "cm")
+    )
+}
+
+pca_panels <- list(build_pca_panel("group", make_palette(levels(pca_df$group)), "Group", "A. Group"))
+
+# Panel generico por cada columna extra de metadatos: funciona para
+# cualquier variable categorica o numerica-discretizada sin necesidad de
+# codificar bandas de riesgo especificas a mano (adaptalo si necesitas una
+# regla de corte particular, p.ej. edad o WBC en tramos clinicos).
+for (col in EXTRA_METADATA_COLS) {
+  tag <- LETTERS[length(pca_panels) + 1]
+  pca_df[[col]] <- factor(pca_df[[col]])
+  pal <- make_palette(levels(pca_df[[col]]))
+  pca_panels[[length(pca_panels) + 1]] <- build_pca_panel(
+    col, pal, col, sprintf("%s. %s", tag, col)
+  )
+}
+
+fig4 <- wrap_plots(pca_panels, ncol = min(3, length(pca_panels))) +
+  plot_layout(axes = "collect") +
+  plot_annotation(
+    title = "PRINCIPAL COMPONENT ANALYSIS",
+    theme = theme(plot.title = element_text(hjust = 0.5, face = "bold",
+                                             size = SIZE_TITLE + 2, family = FONT_FAMILY))
+  )
+
+save_fig(fig4, "04_pca", width = FIG_W * min(3, length(pca_panels)) / 3 * 1.35,
+         height = FIG_H * ceiling(length(pca_panels) / 3) / 3)
+message("Figure 4 (PCA) saved.")
+
+message("Done. EDA outputs written to ", RESULT_DIR, " and ", FIGURE_DIR, ".")
